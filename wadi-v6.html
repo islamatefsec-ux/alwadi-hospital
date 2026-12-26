@@ -1315,7 +1315,7 @@ Views.dashboard = function () {
   const opdToday = d.opd.filter((o) => isToday(o.createdAt)).length;
   const admitted = d.admissions.filter((a) => a.status === 'admitted');
   const totalBeds = d.rooms.reduce((s, r) => s + Number(r.beds), 0);
-  const occ = Math.round((admitted.length / totalBeds) * 100);
+  const occ = totalBeds > 0 ? Math.round((admitted.length / totalBeds) * 100) : 0;
   const due = d.invoices.reduce((s, i) => s + (Number(i.total) - Number(i.paid)), 0);
 
   const recent = [...d.invoices].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 6);
