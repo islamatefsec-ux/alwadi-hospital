@@ -359,6 +359,440 @@ body{background:radial-gradient(1100px 520px at 100% -10%, #e8f5ef 0%, transpare
 window.WADI_FIREBASE = { projectId: 'diagno-lab', apiKey: 'AIzaSyA9gVtEdoGPVVu55Z82VKZwZ5O2-nASgss', authDomain: 'diagno-lab.firebaseapp.com' };
 </script>
 <script>
+/* ================= الوادي — backend حقيقي (Firebase Auth + Firestore) =================
+   بدون SDK: نداءات REST مباشرة عشان البرنامج يفضل ملف واحد.
+   الموديل: hospitals/{orgId} فيه أعضاء المستشفى، hospitals/{orgId}/state/{collection} للبيانات،
+   hospitals/{orgId}/meta/settings للإعدادات، wadiprofiles/{uid} لحساب المستخدم،
+   hospitalcodes/{code} للانضمام بكود المستشفى.
+   كل حساب لازم يكون مسجل بالبريد وكلمة سر، والبيانات بتتحفظ على السيرفر وبتفضل بعد القفل.
+*/
+const FB = {
+  cfg: null,
+  user: null,
+  orgId: null,
+  org: null,
+  lastError: '',
+  online: true,
+  _last: {},
+  _lastMeta: '',
+  _timer: null,
+  _busy: false,
+  COLLS: ['patients', 'doctors', 'staff', 'rooms', 'opd', 'admissions', 'invoices', 'accounts', 'journal', 'expenses', 'cashAccounts', 'payroll', 'pharmacy', 'inventory', 'supplies', 'users', 'audit'],
+  CHUNK: 600000,
+
+  /* ---------- config ---------- */
+  loadCfg() {
+    const s = (Store.data && Store.data.settings && Store.data.settings.firebase) || {};
+    const baked = window.WADI_FIREBASE || {};
+    this.cfg = {
+      projectId: baked.projectId || s.projectId || '',
+      apiKey: baked.apiKey || s.apiKey || '',
+      authDomain: baked.authDomain || s.authDomain || ((baked.projectId || s.projectId || '') + '.firebaseapp.com')
+    };
+    return this.cfg;
+  },
+  enabled() { const c = this.loadCfg(); return !!(c.projectId && c.apiKey); },
+  base() { return `https://firestore.googleapis.com/v1/projects/${this.cfg.projectId}/databases/(default)/documents`; },
+  key() { return `?key=${this.cfg.apiKey}`; },
+
+  /* ---------- auth ---------- */
+  async _authCall(path, body) {
+    const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:${path}?key=${this.cfg.apiKey}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d && d.error && d.error.message) || ('HTTP ' + r.status));
+    return d;
+  },
+  _setSession(d) {
+    this.user = {
+      uid: d.localId || (this.user && this.user.uid),
+      email: d.email || (this.user && this.user.email),
+      idToken: d.idToken,
+      refreshToken: d.refreshToken || (this.user && this.user.refreshToken),
+      expiresAt: Date.now() + Number(d.expiresIn || 3600) * 1000 - 60000
+    };
+    try { localStorage.setItem('wadi-fb', JSON.stringify(this.user)); } catch (e) {}
+  },
+  restoreSession() {
+    try {
+      const raw = localStorage.getItem('wadi-fb');
+      if (raw) { this.user = JSON.parse(raw); return true; }
+    } catch (e) {}
+    return false;
+  },
+  async signUp(email, password) {
+    const d = await this._authCall('signUp', { email, password, returnSecureToken: true });
+    this._setSession(d);
+    return this.user;
+  },
+  async signIn(email, password) {
+    const d = await this._authCall('signInWithPassword', { email, password, returnSecureToken: true });
+    this._setSession(d);
+    return this.user;
+  },
+  async refresh() {
+    if (!this.user || !this.user.refreshToken) return false;
+    const r = await fetch(`https://securetoken.googleapis.com/v1/token?key=${this.cfg.apiKey}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(this.user.refreshToken)}`
+    });
+    if (!r.ok) return false;
+    const d = await r.json();
+    this.user.idToken = d.id_token;
+    this.user.refreshToken = d.refresh_token;
+    this.user.expiresAt = Date.now() + Number(d.expires_in || 3600) * 1000 - 60000;
+    try { localStorage.setItem('wadi-fb', JSON.stringify(this.user)); } catch (e) {}
+    return true;
+  },
+  async token() {
+    if (!this.user) return null;
+    if (Date.now() > this.user.expiresAt) { const ok = await this.refresh(); if (!ok) return null; }
+    return this.user.idToken;
+  },
+  async resetPassword(email) { await this._authCall('sendOobCode', { requestType: 'PASSWORD_RESET', email }); },
+  signOutLocal() {
+    this.user = null; this.orgId = null; this.org = null;
+    this._last = {}; this._lastMeta = '';
+    try { localStorage.removeItem('wadi-fb'); } catch (e) {}
+  },
+
+  /* ---------- firestore values ---------- */
+  enc(v) {
+    if (v === null || v === undefined) return { nullValue: null };
+    if (typeof v === 'string') return { stringValue: v };
+    if (typeof v === 'boolean') return { booleanValue: v };
+    if (typeof v === 'number') return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+    if (Array.isArray(v)) return { arrayValue: { values: v.map((x) => this.enc(x)) } };
+    return { mapValue: { fields: this.fields(v) } };
+  },
+  fields(obj) { const f = {}; Object.keys(obj || {}).forEach((k) => { if (obj[k] !== undefined) f[k] = this.enc(obj[k]); }); return f; },
+  dec(v) {
+    if (!v || typeof v !== 'object') return null;
+    if ('nullValue' in v) return null;
+    if ('stringValue' in v) return v.stringValue;
+    if ('booleanValue' in v) return v.booleanValue;
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('timestampValue' in v) return v.timestampValue;
+    if ('arrayValue' in v) return (v.arrayValue.values || []).map((x) => this.dec(x));
+    if ('mapValue' in v) return this.decFields(v.mapValue.fields || {});
+    return null;
+  },
+  decFields(f) { const o = {}; Object.keys(f || {}).forEach((k) => { o[k] = this.dec(f[k]); }); return o; },
+
+  /* ---------- firestore calls ---------- */
+  async _fetch(url, opts) {
+    const tok = await this.token();
+    if (!tok) return { ok: false, status: 401, error: 'no-token' };
+    const r = await fetch(url, Object.assign({}, opts, { headers: Object.assign({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok }, (opts && opts.headers) || {}) }));
+    let body = null;
+    try { body = await r.json(); } catch (e) {}
+    if (!r.ok) return { ok: false, status: r.status, error: (body && body.error && body.error.message) || ('HTTP ' + r.status) };
+    return { ok: true, status: r.status, data: body };
+  },
+  async getDoc(path) {
+    const r = await this._fetch(`${this.base()}/${path}${this.key()}`);
+    if (!r.ok) return r;
+    return { ok: true, data: this.decFields(r.data.fields || {}), exists: true };
+  },
+  async setDoc(path, obj, merge) {
+    const q = merge ? `&updateMask.fieldPaths=${Object.keys(obj).join('&updateMask.fieldPaths=')}` : '';
+    return this._fetch(`${this.base()}/${path}${this.key()}${q}`, { method: 'PATCH', body: JSON.stringify({ fields: this.fields(obj) }) });
+  },
+  async delDoc(path) { return this._fetch(`${this.base()}/${path}${this.key()}`, { method: 'DELETE' }); },
+
+  /* ---------- org (المستشفى) ---------- */
+  makeCode() { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 6; i++) s += a[Math.floor(Math.random() * a.length)]; return s; },
+  async loadProfile() {
+    const r = await this.getDoc(`wadiprofiles/${this.user.uid}`);
+    if (r.ok && r.data && r.data.orgId) { this.orgId = r.data.orgId; return r.data; }
+    return null;
+  },
+  async createOrg(orgName, personName) {
+    const id = 'hosp_' + this.user.uid.slice(0, 10) + '_' + Math.random().toString(36).slice(2, 7);
+    const org = { name: orgName || 'مستشفى جديد', code: this.makeCode(), members: [this.user.uid], owner: this.user.uid, app: 'wadi', createdAt: new Date().toISOString() };
+    const r = await this.setDoc(`hospitals/${id}`, org);
+    if (!r.ok) throw new Error(r.error);
+    await this.setDoc(`hospitalcodes/${org.code}`, { orgId: id, createdAt: org.createdAt });
+    await this.setDoc(`wadiprofiles/${this.user.uid}`, { orgId: id, email: this.user.email, name: personName || this.user.email, role: 'مدير', createdAt: new Date().toISOString() });
+    this.orgId = id; this.org = org;
+    return org;
+  },
+  async joinOrg(code, personName) {
+    const c = String(code || '').trim().toUpperCase();
+    if (!c) throw new Error('اكتب كود المستشفى');
+    const r = await this.getDoc(`hospitalcodes/${c}`);
+    if (!r.ok || !r.data || !r.data.orgId) throw new Error('الكود مش موجود');
+    const orgId = r.data.orgId;
+    const org = await this.getDoc(`hospitals/${orgId}`);
+    if (!org.ok) throw new Error('مش قادر أقرا المستشفى');
+    const members = Array.isArray(org.data.members) ? org.data.members.slice() : [];
+    if (!members.includes(this.user.uid)) members.push(this.user.uid);
+    const w = await this.setDoc(`hospitals/${orgId}`, { members }, true);
+    if (!w.ok) throw new Error(w.error);
+    await this.setDoc(`wadiprofiles/${this.user.uid}`, { orgId, email: this.user.email, name: personName || this.user.email, role: 'مشاهدة', createdAt: new Date().toISOString() });
+    this.orgId = orgId; this.org = Object.assign({}, org.data, { members });
+    return this.org;
+  },
+  async loadOrg() {
+    const r = await this.getDoc(`hospitals/${this.orgId}`);
+    if (!r.ok) return null;
+    this.org = r.data;
+    return r.data;
+  },
+
+  /* ---------- data ---------- */
+  async loadState() {
+    const out = { settings: null, counters: null, meta: null };
+    const meta = await this.getDoc(`hospitals/${this.orgId}/meta/settings`);
+    if (meta.ok) {
+      out.settings = meta.data.settings || null;
+      out.counters = meta.data.counters || null;
+      out.meta = meta.data.meta || null;
+    }
+    for (const coll of this.COLLS) {
+      const r = await this.getDoc(`hospitals/${this.orgId}/state/${coll}`);
+      if (!r.ok || !r.data) { out[coll] = []; continue; }
+      try {
+        if (r.data.parts) {
+          let rows = [];
+          for (let i = 0; i < Number(r.data.parts); i++) {
+            const p = await this.getDoc(`hospitals/${this.orgId}/state/${coll}__${i}`);
+            if (p.ok && p.data && p.data.json) rows = rows.concat(JSON.parse(p.data.json));
+          }
+          out[coll] = rows;
+        } else {
+          out[coll] = JSON.parse(r.data.json || '[]');
+        }
+      } catch (e) { out[coll] = []; }
+    }
+    return out;
+  },
+  _collJson(coll) { return JSON.stringify((Store.data && Store.data[coll]) || []); },
+  _metaDoc() { return { settings: Store.data.settings, counters: Store.data.counters, meta: Store.data.meta, updatedAt: new Date().toISOString() }; },
+  snapshotState() {
+    const snap = {};
+    this.COLLS.forEach((coll) => { snap[coll] = this._collJson(coll); });
+    return snap;
+  },
+  async _writeColl(coll, rows) {
+    const json = JSON.stringify(rows);
+    if (json.length <= this.CHUNK) {
+      return this.setDoc(`hospitals/${this.orgId}/state/${coll}`, { json, n: rows.length, updatedAt: new Date().toISOString() });
+    }
+    const parts = [];
+    let cur = [], size = 0;
+    for (const row of rows) {
+      const s = JSON.stringify(row).length + 1;
+      if (size + s > this.CHUNK && cur.length) { parts.push(cur); cur = []; size = 0; }
+      cur.push(row); size += s;
+    }
+    if (cur.length) parts.push(cur);
+    for (let i = 0; i < parts.length; i++) {
+      await this.setDoc(`hospitals/${this.orgId}/state/${coll}__${i}`, { json: JSON.stringify(parts[i]), updatedAt: new Date().toISOString() });
+    }
+    return this.setDoc(`hospitals/${this.orgId}/state/${coll}`, { parts: parts.length, n: rows.length, updatedAt: new Date().toISOString() });
+  },
+  scheduleFlush() {
+    if (!this.orgId || !this.user) return;
+    clearTimeout(this._timer);
+    this._timer = setTimeout(() => this.flush(), 800);
+  },
+  async flush() {
+    if (!this.orgId || !this.user || this._busy || !this.enabled()) return;
+    this._busy = true;
+    try {
+      for (const coll of this.COLLS) {
+        const cur = this._collJson(coll);
+        if (this._last[coll] !== cur) {
+          const r = await this._writeColl(coll, (Store.data && Store.data[coll]) || []);
+          if (r && r.ok) this._last[coll] = cur;
+          else { this.online = false; this.lastError = (r && r.error) || 'write-failed'; }
+        }
+      }
+      const metaDoc = this._metaDoc();
+      const metaStr = JSON.stringify(metaDoc);
+      if (this._lastMeta !== metaStr) {
+        const r = await this.setDoc(`hospitals/${this.orgId}/meta/settings`, metaDoc);
+        if (r && r.ok) { this._lastMeta = metaStr; this.online = true; }
+        else { this.online = false; this.lastError = (r && r.error) || 'meta-failed'; }
+      }
+      if (typeof paintCloudChip === 'function') paintCloudChip();
+    } catch (e) {
+      this.online = false;
+      this.lastError = String(e.message || e);
+      if (typeof paintCloudChip === 'function') paintCloudChip();
+    } finally { this._busy = false; }
+  },
+  statusText() {
+    if (!this.enabled()) return 'Firebase غير مضبوط';
+    if (!this.user) return 'مش مسجل دخول';
+    if (!this.orgId) return 'من غير مستشفى';
+    const name = (this.org && this.org.name) || 'المستشفى';
+    return name + (this.online ? ' — محفوظ على Firebase' : ' — آخر تعديل مش متزامن');
+  }
+};
+
+
+/* سجل النشاط */
+function audit(action, target, note) {
+  try {
+    if (!Store.data) return;
+    if (!Array.isArray(Store.data.audit)) Store.data.audit = [];
+    Store.data.audit.unshift({ id: 'a' + Date.now() + Math.random().toString(36).slice(2, 6), at: new Date().toISOString(), action, target: target || '', note: note || '', user: (typeof currentUser === 'function' ? (currentUser().name || '') : '') });
+    if (Store.data.audit.length > 500) Store.data.audit.length = 500;
+  } catch (e) {}
+}
+
+/* ---------- بعد الدخول: ابنِ بيانات البرنامج من السيرفر ---------- */
+async function afterAuth(isNew) {
+  const prof = await FB.loadProfile();
+  if (!prof || !prof.orgId) {
+    await FB.createOrg(Store.data.settings.hospitalName || 'مستشفى جديد', (prof && prof.name) || FB.user.email);
+  }
+  await FB.loadOrg();
+  // كود المستشفى لازم يكون منشور عشان الفريق ينضم بيه
+  try {
+    if (FB.org && FB.org.code) {
+      const chk = await FB.getDoc(`hospitalcodes/${FB.org.code}`);
+      if (!chk.ok || !chk.data) await FB.setDoc(`hospitalcodes/${FB.org.code}`, { orgId: FB.orgId, createdAt: FB.org.createdAt || new Date().toISOString() });
+    }
+  } catch (e) {}
+  const d = await FB.loadState();
+  const base = blankData();
+  base.settings = Object.assign({}, base.settings, d.settings || {});
+  base.counters = Object.assign({}, base.counters, d.counters || {});
+  base.meta = Object.assign({}, base.meta, d.meta || {});
+  FB.COLLS.forEach((k) => { base[k] = Array.isArray(d[k]) ? d[k] : []; });
+  if (FB.org && FB.org.name) base.settings.hospitalName = FB.org.name;
+  // حساب المستخدم لازم يكون موجود في قائمة مستخدمي المستشفى
+  let me = base.users.find((u) => (u.email || '').toLowerCase() === (FB.user.email || '').toLowerCase());
+  if (!me) {
+    me = { id: FB.user.uid, name: (prof && prof.name) || FB.user.email, email: FB.user.email, role: (prof && prof.role) || 'مدير', active: true };
+    base.users.push(me);
+  } else if (!me.name || me.name === me.email) {
+    me.name = (prof && prof.name) || me.name;
+  }
+  base.settings.currentUserId = me.id;
+  Store.data = base;
+  Store.migrate();
+  // أول تحميل: نكتب كل المجموعات (عشان الهياكل الأساسية تتحفظ من أول مرة)
+  FB._last = {};
+  FB._lastMeta = '';
+  try { await FB.setDoc(`hospitals/${FB.orgId}/users/${me.id}`, me); } catch (e) {}
+  await Store.save(true);
+  const ov = document.getElementById('loginOverlay'); if (ov) ov.remove();
+  sessionStorage.setItem('wadi-session', me.id);
+  audit(isNew ? 'إنشاء حساب' : 'دخول', FB.user.email, (FB.org && FB.org.name) || '');
+  renderView(); paintUser(); FB.scheduleFlush();
+  return true;
+}
+
+/* ---------- شاشة الدخول الحقيقية ---------- */
+function showCloudLogin() {
+  const div = document.createElement('div');
+  div.id = 'loginOverlay';
+  div.style.cssText = 'position:fixed;inset:0;background:linear-gradient(135deg,#12324f,#1f4e79 55%,#3a7bb5);display:flex;align-items:center;justify-content:center;z-index:200';
+  div.innerHTML = `<div style="background:#fff;border-radius:20px;padding:32px;width:420px;box-shadow:0 24px 70px rgba(0,0,0,.35)">
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px">
+      <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0id2ciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMTRiOGE2Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA2NGU0NSIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTciIGZpbGw9InVybCgjd2cpIi8+CiAgPHBhdGggZD0iTTEyIDQwYzUuNSAwIDUuNS05IDExLTlzNS41IDkgMTEgOSA1LjUtOSAxMS05IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iMy40IiBzdHJva2UtbGluZWNhcD0icm91bmQiIG9wYWNpdHk9IjAuNTUiLz4KICA8cGF0aCBkPSJNMzIgMTMuNWMwIDAgOS41IDEwLjYgOS41IDE2LjNBOS41IDkuNSAwIDEgMSAyMi41IDI5LjhDMjIuNSAyNC4xIDMyIDEzLjUgMzIgMTMuNXoiIGZpbGw9IiNmZmZmZmYiLz4KICA8cGF0aCBkPSJNMzIgMjIuNXY5LjVNMjcuNSAyNy41aDkiIHN0cm9rZT0iIzBiNmE1ZSIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4=" style="width:46px;height:46px" />
+      <div><div style="font-size:18px;font-weight:800">الوادي</div><div style="font-size:11.5px;color:#777">نظام إدارة المستشفى — 1.0.0</div></div>
+    </div>
+    <div id="lgTitle" style="font-size:13.5px;font-weight:800;margin-bottom:10px">الدخول بالبريد وكلمة السر</div>
+    <div id="lgName" style="display:none"><input id="lgPerson" placeholder="اسمك" style="width:100%;padding:11px 13px;border:1px solid #e3e8ee;border-radius:11px;margin-bottom:9px" /></div>
+    <div id="lgFactory" style="display:none"><input id="lgFactoryName" placeholder="اسم المستشفى" style="width:100%;padding:11px 13px;border:1px solid #e3e8ee;border-radius:11px;margin-bottom:9px" /></div>
+    <input id="lgEmail" placeholder="name@hospital.com" style="width:100%;padding:11px 13px;border:1px solid #e3e8ee;border-radius:11px;margin-bottom:9px" />
+    <input id="lgPass" type="password" placeholder="كلمة السر (٦ حروف على الأقل)" style="width:100%;padding:11px 13px;border:1px solid #e3e8ee;border-radius:11px;margin-bottom:12px" />
+    <button id="lgBtn" class="btn btn-primary" style="width:100%;justify-content:center" onclick="doCloudAuth()">دخول</button>
+    <div style="display:flex;gap:8px;margin-top:10px;justify-content:center">
+      <button class="chip" style="cursor:pointer" onclick="toggleSignup()">حساب جديد</button>
+      <button class="chip" style="cursor:pointer" onclick="doCloudForgot()">نسيت كلمة السر</button>
+    </div>
+    <div style="margin-top:16px;font-size:11px;color:#999;text-align:center;line-height:1.8">حسابك مربوط بمستشفىك — البيانات بتتحفظ على Firebase وبتفضل بعد ما تقفل وتفتح</div>
+  </div>`;
+  document.body.appendChild(div);
+  const first = document.getElementById('lgEmail');
+  if (first) setTimeout(() => first.focus(), 80);
+}
+
+let _signupMode = false;
+window.toggleSignup = function () {
+  _signupMode = !_signupMode;
+  document.getElementById('lgTitle').textContent = _signupMode ? 'حساب جديد + مستشفى جديد' : 'الدخول بالبريد وكلمة السر';
+  document.getElementById('lgName').style.display = _signupMode ? '' : 'none';
+  document.getElementById('lgFactory').style.display = _signupMode ? '' : 'none';
+  document.getElementById('lgBtn').textContent = _signupMode ? 'إنشاء الحساب' : 'دخول';
+};
+
+window.doCloudAuth = async function () {
+  const email = (document.getElementById('lgEmail').value || '').trim();
+  const pass = document.getElementById('lgPass').value || '';
+  if (!email.includes('@')) return toast('البريد مش صحيح', 'err');
+  if (pass.length < 6) return toast('كلمة السر لازم ٦ حروف على الأقل', 'err');
+  const btn = document.getElementById('lgBtn');
+  try {
+    btn.disabled = true;
+    if (_signupMode) {
+      const person = (document.getElementById('lgPerson').value || '').trim();
+      const fac = (document.getElementById('lgFactoryName').value || '').trim();
+      if (person.length < 3) { btn.disabled = false; return toast('اكتب اسمك', 'err'); }
+      if (fac.length < 3) { btn.disabled = false; return toast('اكتب اسم المستشفى', 'err'); }
+      toast('بيتم إنشاء الحساب…');
+      await FB.signUp(email, pass);
+      await FB.createOrg(fac, person);
+      await afterAuth(true);
+      toast('تم إنشاء الحساب والمستشفى', 'ok');
+    } else {
+      toast('بيتم الدخول…');
+      await FB.signIn(email, pass);
+      await afterAuth(false);
+      toast('أهلًا ' + currentUser().name, 'ok');
+    }
+  } catch (e) {
+    btn.disabled = false;
+    toast(fbError(e.message), 'err');
+  }
+};
+
+window.doCloudForgot = async function () {
+  const email = (document.getElementById('lgEmail').value || '').trim();
+  if (!email) return toast('اكتب بريدك الأول', 'err');
+  try { await FB.resetPassword(email); toast('بعتنالك لينك تغيير كلمة السر على بريدك', 'ok'); }
+  catch (e) { toast(fbError(e.message), 'err'); }
+};
+
+window.doCloudSignOut = function () {
+  try { FB.signOutLocal(); } catch (e) {}
+  sessionStorage.removeItem('wadi-session');
+  location.reload();
+};
+
+window.doJoinFactory = async function () {
+  const code = (document.getElementById('join-code').value || '').trim();
+  if (!code) return toast('اكتب كود المستشفى', 'err');
+  try {
+    toast('بيتم الانضمام…');
+    const nm = (currentUser() && currentUser().name) || '';
+    await FB.joinOrg(code, nm);
+    await afterAuth(false);
+    toast('انضممت للمستشفى ' + ((FB.org && FB.org.name) || ''), 'ok');
+  } catch (e) { toast(String(e.message || e), 'err'); }
+};
+
+function fbError(code) {
+  const m = String(code || '');
+  if (m.includes('EMAIL_EXISTS')) return 'البريد ده متسجل قبل كده — جرّب تدخل بيه';
+  if (m.includes('EMAIL_NOT_FOUND')) return 'البريد ده مش متسجل';
+  if (m.includes('INVALID_PASSWORD') || m.includes('INVALID_LOGIN_CREDENTIALS')) return 'البريد أو كلمة السر مش صح';
+  if (m.includes('WEAK_PASSWORD')) return 'كلمة السر ضعيفة — ٦ حروف على الأقل';
+  if (m.includes('TOO_MANY_ATTEMPTS')) return 'محاولات كتير — استنى شوية وجرب تاني';
+  if (m.includes('OPERATION_NOT_ALLOWED')) return 'تسجيل الدخول بالبريد مش مفعّل في المشروع';
+  if (m.includes('PERMISSION_DENIED')) return 'مفيش صلاحية للوصول للبيانات — اتأكد من قواعد Firestore';
+  return m;
+}
+
+;
 /* ================= Diagno Lab — core ================= */
 const ICON_PATHS = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
