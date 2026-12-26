@@ -664,7 +664,7 @@ async function afterAuth(isNew) {
   base.settings = Object.assign({}, base.settings, d.settings || {});
   base.counters = Object.assign({}, base.counters, d.counters || {});
   base.meta = Object.assign({}, base.meta, d.meta || {});
-  FB.COLLS.forEach((k) => { base[k] = Array.isArray(d[k]) ? d[k] : []; });
+  FB.COLLS.forEach((k) => { base[k] = (Array.isArray(d[k]) && d[k].length) ? d[k] : (Array.isArray(base[k]) ? base[k] : []); });
   if (FB.org && FB.org.name) base.settings.hospitalName = FB.org.name;
   // حساب المستخدم لازم يكون موجود في قائمة مستخدمي المستشفى
   let me = base.users.find((u) => (u.email || '').toLowerCase() === (FB.user.email || '').toLowerCase());
